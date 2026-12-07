@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/computedomain"
 	podutils "sigs.k8s.io/lws/pkg/utils/pod"
 )
 
@@ -136,6 +137,7 @@ func newRunner(ctx context.Context, cfg *Config) (*runner, error) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(leaderworkerset.AddToScheme(scheme))
+	utilruntime.Must(computedomain.AddToScheme(scheme))
 	c, err := client.New(restConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		return nil, err
@@ -149,9 +151,12 @@ func newRunner(ctx context.Context, cfg *Config) (*runner, error) {
 	if cfg.usesDevices() {
 		watched = append(watched, &resourcev1.ResourceClaim{})
 	}
+	if cfg.usesComputeDomains() {
+		watched = append(watched, &computedomain.ComputeDomain{})
+	}
 	for _, obj := range watched {
 		if _, err := informers.GetInformer(ctx, obj); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("watching %T: %w", obj, err)
 		}
 	}
 	go func() {
@@ -184,6 +189,11 @@ func (r *runner) run(ctx context.Context) (*Summary, error) {
 			}
 		}
 	}
+	if r.cfg.usesComputeDomains() {
+		controllerCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		go r.runComputeDomainController(controllerCtx)
+	}
 	if err := r.waitForController(ctx); err != nil {
 		return summary, err
 	}
@@ -204,6 +214,11 @@ func (r *runner) run(ctx context.Context) (*Summary, error) {
 		}
 		if r.cfg.usesDevices() {
 			if err := r.checkClaims(ctx, phase.Name); err != nil {
+				return summary, err
+			}
+		}
+		if r.cfg.usesComputeDomains() {
+			if err := r.checkComputeDomains(ctx, phase.Name); err != nil {
 				return summary, err
 			}
 		}
@@ -383,14 +398,14 @@ func podMismatch(pods []corev1.Pod, want map[string]int) string {
 	return ""
 }
 
-// checkClaims waits until every pod of a class that sets devicesPerPod has its
-// ResourceClaim allocated and reserved for it, and no other ResourceClaims
-// are left, for example those of pods removed by scaling down.
+// checkClaims waits until every pod has each of the ResourceClaims of its
+// class allocated and reserved for it, and no other ResourceClaims are left,
+// for example those of pods removed by scaling down.
 func (r *runner) checkClaims(ctx context.Context, phase string) error {
-	withDevices := map[string]bool{}
+	claimNames := map[string][]string{}
 	for _, class := range r.cfg.Classes {
 		for i := range class.Count {
-			withDevices[leaderWorkerSetName(class, i)] = class.DevicesPerPod > 0
+			claimNames[leaderWorkerSetName(class, i)] = class.claimNames()
 		}
 	}
 	var mismatch string
@@ -403,7 +418,7 @@ func (r *runner) checkClaims(ctx context.Context, phase string) error {
 		if err := r.cache.List(ctx, claims, client.InNamespace(r.cfg.Namespace)); err != nil {
 			return false, err
 		}
-		mismatch = claimMismatch(pods.Items, claims.Items, withDevices)
+		mismatch = claimMismatch(pods.Items, claims.Items, claimNames)
 		return mismatch == "", nil
 	})
 	if err != nil {
@@ -413,35 +428,34 @@ func (r *runner) checkClaims(ctx context.Context, phase string) error {
 }
 
 // claimMismatch returns how the ResourceClaims differ from what the pods need,
-// or "" when they match. withDevices tells, by LeaderWorkerSet name, whether
-// its pods have a ResourceClaim.
-func claimMismatch(pods []corev1.Pod, claims []resourcev1.ResourceClaim, withDevices map[string]bool) string {
+// or "" when they match. claimNames lists, by LeaderWorkerSet name, the
+// ResourceClaims each of its pods has.
+func claimMismatch(pods []corev1.Pod, claims []resourcev1.ResourceClaim, claimNames map[string][]string) string {
 	byName := map[string]*resourcev1.ResourceClaim{}
 	for i := range claims {
 		byName[claims[i].Name] = &claims[i]
 	}
 	for _, pod := range pods {
-		if !withDevices[pod.Labels[leaderworkerset.SetNameLabelKey]] {
-			continue
-		}
-		var name string
-		for _, status := range pod.Status.ResourceClaimStatuses {
-			if status.Name == claimName && status.ResourceClaimName != nil {
-				name = *status.ResourceClaimName
+		for _, podClaim := range claimNames[pod.Labels[leaderworkerset.SetNameLabelKey]] {
+			var name string
+			for _, status := range pod.Status.ResourceClaimStatuses {
+				if status.Name == podClaim && status.ResourceClaimName != nil {
+					name = *status.ResourceClaimName
+				}
 			}
-		}
-		if name == "" {
-			return fmt.Sprintf("pod %s has no ResourceClaim", pod.Name)
-		}
-		claim := byName[name]
-		if claim == nil {
-			return fmt.Sprintf("ResourceClaim %s of pod %s is missing or used by another pod", name, pod.Name)
-		}
-		delete(byName, name)
-		if claim.Status.Allocation == nil || !slices.ContainsFunc(claim.Status.ReservedFor, func(ref resourcev1.ResourceClaimConsumerReference) bool {
-			return ref.UID == pod.UID
-		}) {
-			return fmt.Sprintf("ResourceClaim %s of pod %s is not allocated and reserved for it", name, pod.Name)
+			if name == "" {
+				return fmt.Sprintf("pod %s has no ResourceClaim %s", pod.Name, podClaim)
+			}
+			claim := byName[name]
+			if claim == nil {
+				return fmt.Sprintf("ResourceClaim %s of pod %s is missing or used by another pod", name, pod.Name)
+			}
+			delete(byName, name)
+			if claim.Status.Allocation == nil || !slices.ContainsFunc(claim.Status.ReservedFor, func(ref resourcev1.ResourceClaimConsumerReference) bool {
+				return ref.UID == pod.UID
+			}) {
+				return fmt.Sprintf("ResourceClaim %s of pod %s is not allocated and reserved for it", name, pod.Name)
+			}
 		}
 	}
 	if len(byName) > 0 {

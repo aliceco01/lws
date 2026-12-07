@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,17 +35,19 @@ import (
 	"sigs.k8s.io/yaml"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/computedomain"
 )
 
 func TestConfigValidate(t *testing.T) {
 	tests := map[string]func(*Config){
-		"no namespace":                   func(c *Config) { c.Namespace = "" },
-		"no timeout":                     func(c *Config) { c.Timeout = metav1.Duration{} },
-		"duplicate class":                func(c *Config) { c.Classes = append(c.Classes, c.Classes[0]) },
-		"no LeaderWorkerSets in a class": func(c *Config) { c.Classes[0].Count = 0 },
-		"scale phase of unknown class":   func(c *Config) { c.Scale[0].Replicas = map[string]int32{"other": 1} },
-		"scale phase named like create":  func(c *Config) { c.Scale[0].Name = phaseCreate },
-		"devices without a device class": func(c *Config) { c.Classes[0].DevicesPerPod = 1 },
+		"no namespace":                          func(c *Config) { c.Namespace = "" },
+		"no timeout":                            func(c *Config) { c.Timeout = metav1.Duration{} },
+		"duplicate class":                       func(c *Config) { c.Classes = append(c.Classes, c.Classes[0]) },
+		"no LeaderWorkerSets in a class":        func(c *Config) { c.Classes[0].Count = 0 },
+		"scale phase of unknown class":          func(c *Config) { c.Scale[0].Replicas = map[string]int32{"other": 1} },
+		"scale phase named like create":         func(c *Config) { c.Scale[0].Name = phaseCreate },
+		"devices without a device class":        func(c *Config) { c.Classes[0].DevicesPerPod = 1 },
+		"compute domain without a device class": func(c *Config) { c.Classes[0].AutoComputeDomain = true },
 		"negative devices": func(c *Config) {
 			c.DeviceClassName = "gpu"
 			c.Classes[0].DevicesPerPod = -1
@@ -78,14 +81,17 @@ func TestShippedConfigs(t *testing.T) {
 	if _, err := loadConfig("../configs/smoke/generator.yaml"); err != nil {
 		t.Error(err)
 	}
-	for _, name := range []string{"baseline", "dra"} {
+	for _, name := range []string{"baseline", "dra", "compute-domain"} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := loadConfig("../configs/" + name + "/generator.yaml")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, want := cfg.usesDevices(), name == "dra"; got != want {
+			if got, want := cfg.usesDevices(), name != "baseline"; got != want {
 				t.Errorf("usesDevices() = %t, want %t", got, want)
+			}
+			if got, want := cfg.usesComputeDomains(), name == "compute-domain"; got != want {
+				t.Errorf("usesComputeDomains() = %t, want %t", got, want)
 			}
 			spec, err := loadRangeSpec("../configs/" + name + "/rangespec.yaml")
 			if err != nil {
@@ -156,6 +162,58 @@ func TestBuildWithDevices(t *testing.T) {
 	}
 }
 
+func TestBuildWithComputeDomain(t *testing.T) {
+	cfg := &Config{Namespace: "ns", DeviceClassName: "gpu"}
+	class := Class{Name: "cd", Replicas: 1, Size: 2, DevicesPerPod: 1, AutoComputeDomain: true}
+	lws := cfg.buildLeaderWorkerSet(class, 0)
+	if got := lws.Annotations[leaderworkerset.AutoComputeDomainAnnotationKey]; got != leaderworkerset.AutoComputeDomainEnabled {
+		t.Errorf("auto-compute-domain annotation = %q, want enabled", got)
+	}
+	for _, tpl := range []*corev1.PodTemplateSpec{lws.Spec.LeaderWorkerTemplate.LeaderTemplate, &lws.Spec.LeaderWorkerTemplate.WorkerTemplate} {
+		if got, want := tpl.Annotations[leaderworkerset.ComputeDomainContainersAnnotationKey], tpl.Spec.Containers[0].Name; got != want {
+			t.Errorf("compute-domain-containers = %q, want %q", got, want)
+		}
+		// The controller injects the channel claim when it admits the pod.
+		if len(tpl.Spec.ResourceClaims) != 1 {
+			t.Errorf("template ResourceClaims = %v, want only the devices of the class", tpl.Spec.ResourceClaims)
+		}
+	}
+	if diff := cmp.Diff([]string{claimName, computedomain.ChannelClaimName}, class.claimNames()); diff != "" {
+		t.Errorf("claimNames() (-want +got):\n%s", diff)
+	}
+	if plain := cfg.buildLeaderWorkerSet(Class{Name: "plain", Replicas: 1, Size: 1}, 0); plain.Annotations != nil {
+		t.Errorf("a class without autoComputeDomain has annotations %v", plain.Annotations)
+	}
+
+	cd := &computedomain.ComputeDomain{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cd-0-abc", UID: "uid"},
+		Spec: computedomain.ComputeDomainSpec{Channel: &computedomain.ComputeDomainChannelSpec{
+			ResourceClaimTemplate: computedomain.ComputeDomainResourceClaimTemplate{Name: "cd-0-abc"}}}}
+	template := cfg.buildChannelTemplate(cd)
+	if template.Namespace != "ns" || template.Name != "cd-0-abc" {
+		t.Errorf("channel template is %s/%s, want ns/cd-0-abc", template.Namespace, template.Name)
+	}
+	wantOwner := []metav1.OwnerReference{{APIVersion: "resource.nvidia.com/v1beta1", Kind: "ComputeDomain", Name: "cd-0-abc", UID: "uid"}}
+	if diff := cmp.Diff(wantOwner, template.OwnerReferences); diff != "" {
+		t.Errorf("channel template owners (-want +got):\n%s", diff)
+	}
+	if got := template.Spec.Spec.Devices.Requests[0].Exactly; got.DeviceClassName != "gpu" || got.Count != 1 {
+		t.Errorf("channel template requests %+v, want one gpu device", got)
+	}
+}
+
+func TestWantComputeDomains(t *testing.T) {
+	r := &runner{
+		cfg: &Config{Classes: []Class{
+			{Name: "cd", Count: 2, AutoComputeDomain: true},
+			{Name: "plain", Count: 1},
+		}},
+		replicas: map[string]int32{"cd-0": 3, "cd-1": 1, "plain-0": 5},
+	}
+	if got := r.wantComputeDomains(); got != 4 {
+		t.Errorf("wantComputeDomains() = %d, want 4", got)
+	}
+}
+
 func TestClaimMismatch(t *testing.T) {
 	pod := func(name, set, claim string) corev1.Pod {
 		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), Labels: map[string]string{leaderworkerset.SetNameLabelKey: set}}}
@@ -185,7 +243,7 @@ func TestClaimMismatch(t *testing.T) {
 		want   string
 	}{
 		"match":                 {pods: []corev1.Pod{leader, worker, plain}, claims: claims},
-		"claim not created yet": {pods: []corev1.Pod{leader, pod("a-0-1", "a", "")}, claims: claims[:1], want: "pod a-0-1 has no ResourceClaim"},
+		"claim not created yet": {pods: []corev1.Pod{leader, pod("a-0-1", "a", "")}, claims: claims[:1], want: "pod a-0-1 has no ResourceClaim devices"},
 		"claim missing":         {pods: []corev1.Pod{leader, worker}, claims: claims[:1], want: "ResourceClaim a-0-1-devices of pod a-0-1 is missing or used by another pod"},
 		"claim not allocated": {pods: []corev1.Pod{leader, worker}, claims: []resourcev1.ResourceClaim{claims[0], claim("a-0-1-devices", "a-0-1", false)},
 			want: "ResourceClaim a-0-1-devices of pod a-0-1 is not allocated and reserved for it"},
@@ -197,10 +255,28 @@ func TestClaimMismatch(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := claimMismatch(tc.pods, tc.claims, map[string]bool{"a": true, "b": false}); got != tc.want {
+			if got := claimMismatch(tc.pods, tc.claims, map[string][]string{"a": {claimName}}); got != tc.want {
 				t.Errorf("claimMismatch() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	// With auto-compute-domain, every pod also has the channel claim.
+	withChannel := func(p corev1.Pod, claim string) corev1.Pod {
+		p.Status.ResourceClaimStatuses = append(p.Status.ResourceClaimStatuses,
+			corev1.PodResourceClaimStatus{Name: computedomain.ChannelClaimName, ResourceClaimName: ptr.To(claim)})
+		return p
+	}
+	names := map[string][]string{"a": {claimName, computedomain.ChannelClaimName}}
+	both := append(slices.Clone(claims), claim("a-0-channel", "a-0", true))
+	if got := claimMismatch([]corev1.Pod{withChannel(leader, "a-0-channel")}, both[:1:1], names); got != "ResourceClaim a-0-channel of pod a-0 is missing or used by another pod" {
+		t.Errorf("claimMismatch() without the channel claim = %q", got)
+	}
+	if got := claimMismatch([]corev1.Pod{leader}, []resourcev1.ResourceClaim{claims[0]}, names); got != "pod a-0 has no ResourceClaim "+computedomain.ChannelClaimName {
+		t.Errorf("claimMismatch() of a pod without the channel = %q", got)
+	}
+	if got := claimMismatch([]corev1.Pod{withChannel(leader, "a-0-channel")}, []resourcev1.ResourceClaim{claims[0], both[2]}, names); got != "" {
+		t.Errorf("claimMismatch() of a pod with both claims = %q", got)
 	}
 }
 

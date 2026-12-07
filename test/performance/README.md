@@ -21,7 +21,8 @@ not inference throughput.
   limit.
 - **Configs** (`configs/`): `baseline` is the workload the limits are set for:
   many small LeaderWorkerSets and a few large ones, in both group identity
-  modes. `dra` has the same shapes with a ResourceClaim in every pod (see
+  modes. `dra` has the same shapes with a ResourceClaim in every pod, and
+  `compute-domain` has LeaderWorkerSets with auto-compute-domain (see
   [DRA](#dra)). `smoke` has 20 small ones, for checking the harness itself.
 
 | Phase | Operation | A LeaderWorkerSet is done when |
@@ -31,9 +32,11 @@ not inference throughput.
 
 After each phase the runner checks that every LeaderWorkerSet has exactly
 `replicas * size` pods, all Running and Ready, and that there are no others.
-With classes that set `devicesPerPod`, it also checks that each of their pods
-has its ResourceClaim allocated and reserved for it, and that no other
-ResourceClaims are left.
+With classes that set `devicesPerPod` or `autoComputeDomain`, it also checks
+that each of their pods has its ResourceClaims allocated and reserved for it,
+and that no other ResourceClaims are left. With `autoComputeDomain`, it checks
+that there is one ComputeDomain per group and no other, so that it waits until
+the ComputeDomains of removed groups are gone.
 
 ## DRA
 
@@ -53,6 +56,34 @@ kubelet plugin has to prepare the devices.
 ```bash
 PERFORMANCE_GENERATOR_CONFIG=$PWD/test/performance/configs/dra/generator.yaml \
 PERFORMANCE_RANGESPEC=$PWD/test/performance/configs/dra/rangespec.yaml \
+make test-performance
+```
+
+### Auto-compute-domain
+
+A class with `autoComputeDomain: true` sets the
+`leaderworkerset.sigs.k8s.io/auto-compute-domain: enabled` annotation of
+[KEP-1259](../../keps/1259-auto-compute-domain/README.md) on its
+LeaderWorkerSets. The controller creates a ComputeDomain for every group,
+gives every pod a ResourceClaim for the channel of its group's ComputeDomain,
+and removes the ComputeDomains of removed groups. The simulated nodes have no
+`nvidia.com/gpu`, so the pod templates name their containers in
+`leaderworkerset.sigs.k8s.io/compute-domain-containers` instead.
+
+When the config sets `autoComputeDomain`, `hack/e2e-test.sh` installs the
+ComputeDomain CRD from `test/integration/crd`, enables the `AutoComputeDomain`
+feature gate, and deploys the controller from `config/`, which adds the
+ComputeDomain RBAC. No NVIDIA driver runs, so the runner stands in for the
+NVIDIA ComputeDomain controller: it creates the ResourceClaimTemplate each
+ComputeDomain names, requesting one device of `deviceClassName` and owned by
+the ComputeDomain so that it goes with it. It finds new ComputeDomains by
+polling an informer cache every 100ms, which can add up to that much to a
+latency. It runs no IMEX daemons and sets no ComputeDomain status, which the
+LWS controller does not read.
+
+```bash
+PERFORMANCE_GENERATOR_CONFIG=$PWD/test/performance/configs/compute-domain/generator.yaml \
+PERFORMANCE_RANGESPEC=$PWD/test/performance/configs/compute-domain/rangespec.yaml \
 make test-performance
 ```
 
@@ -122,7 +153,7 @@ timeout: 15m                 # per phase, writes included
 nodeSelector: {type: kwok}   # set on every pod, with the tolerations below
 tolerations:
 - {key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}
-deviceClassName: gpu.performance.lws.x-k8s.io  # required with devicesPerPod
+deviceClassName: gpu.performance.lws.x-k8s.io  # required with devicesPerPod or autoComputeDomain
 classes:                     # workload shapes
 - name: small-hash
   count: 80                  # LeaderWorkerSets of this class
@@ -130,6 +161,7 @@ classes:                     # workload shapes
   size: 2                    # pods in each group
   groupIdentity: Hash        # Ordinal when unset
   devicesPerPod: 1           # a ResourceClaim per pod for this many devices
+  autoComputeDomain: false   # true: a ComputeDomain per group, see DRA
 scale:                       # scaling phases, run in order after creation
 - name: scale-up
   replicas: {small-hash: 4}
@@ -138,7 +170,8 @@ scale:                       # scaling phases, run in order after creation
 ## Not covered yet
 
 - Rolling updates, group recreation after a member failure, and deletion.
-- LeaderWorkerSets with auto-compute-domain (KEP-1259), which need a stand-in
-  for the NVIDIA ComputeDomain controller.
+- The `resourceClaims` of the leader and worker PodGroups in
+  `spec.leaderWorkerTemplate.scheduling`, which need workload-aware scheduling.
+- DisaggregatedSets, including their per-slice ComputeDomains.
 - A periodic CI job. The limits in `configs/baseline/rangespec.yaml` stay loose
   until that job has produced enough runs to set them from data.

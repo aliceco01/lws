@@ -349,6 +349,10 @@ gangSchedulingManagement:
         config_content="$config_content
 featureGates:
   WorkloadAwareScheduling: true"
+    elif performance_uses_compute_domains; then
+        config_content="$config_content
+featureGates:
+  AutoComputeDomain: true"
     fi
     echo "$config_content" > controller_manager_config.yaml
     popd
@@ -381,6 +385,8 @@ EOF
       popd
     elif [ "$USE_FAKE_GPU_OPERATOR" == "true" ]; then
       $KUSTOMIZE build "$CWD/test/e2e/config/fake-gpu" | $KUBECTL apply --server-side -f -
+    elif performance_uses_compute_domains; then
+      $KUSTOMIZE build "$CWD/test/performance/config" | $KUBECTL apply --server-side -f -
     else
       $KUSTOMIZE build $CWD/test/e2e/config | $KUBECTL apply --server-side -f -
     fi
@@ -409,9 +415,23 @@ function deploy_kwok {
     $KUBECTL wait --for=condition=Ready node -l type=kwok --timeout=2m
     # Only configs whose pods have ResourceClaims need devices, so the others
     # still run on a cluster without the DRA API.
-    if grep -Eq '^[^#]*devicesPerPod: *[1-9]' "$PERFORMANCE_GENERATOR_CONFIG"; then
+    if grep -Eq '^[^#]*(devicesPerPod: *[1-9]|autoComputeDomain: *true)' "$PERFORMANCE_GENERATOR_CONFIG"; then
         deploy_kwok_devices
     fi
+    # The controller checks for the ComputeDomain API when it starts with the
+    # AutoComputeDomain feature gate, so the CRD comes before it. No NVIDIA
+    # driver runs: the runner creates the ResourceClaimTemplate of each
+    # ComputeDomain.
+    if performance_uses_compute_domains; then
+        $KUBECTL apply --server-side -f "$CWD/test/integration/crd/nvidia-computedomain.yaml"
+        $KUBECTL wait --for=condition=Established crd/computedomains.resource.nvidia.com --timeout=1m
+    fi
+}
+
+# Whether the scalability test runs a generator config with autoComputeDomain,
+# which needs the ComputeDomain CRD and the AutoComputeDomain feature gate.
+function performance_uses_compute_domains {
+    [ "$PERFORMANCE_TEST" == "true" ] && grep -Eq '^[^#]*autoComputeDomain: *true' "$PERFORMANCE_GENERATOR_CONFIG"
 }
 
 # Publishes KWOK_DEVICES_PER_NODE simulated devices of the DeviceClass in
