@@ -1,0 +1,20 @@
+# LeaderWorkerSets with auto-compute-domain (KEP-1259), in both group identity
+# modes, and with a ResourceClaim of their own as well. The controller creates
+# a ComputeDomain for every group and gives every pod a ResourceClaim for its
+# channel. 560 pods, 640 ResourceClaims and 140 ComputeDomains after creation,
+# twice as many after scale-up, and half as many after scale-down.
+namespace: lws-performance
+timeout: 15m
+nodeSelector: {type: kwok}
+tolerations:
+- {key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}
+deviceClassName: gpu.performance.lws.x-k8s.io
+classes:
+- {name: cd-ordinal, count: 30, replicas: 2, size: 4, autoComputeDomain: true}
+- {name: cd-hash, count: 30, replicas: 2, size: 4, groupIdentity: Hash, autoComputeDomain: true}
+- {name: cd-devices, count: 10, replicas: 2, size: 4, devicesPerPod: 1, autoComputeDomain: true}
+scale:
+- name: scale-up
+  replicas: {cd-ordinal: 4, cd-hash: 4, cd-devices: 4}
+- name: scale-down
+  replicas: {cd-ordinal: 1, cd-hash: 1, cd-devices: 1}

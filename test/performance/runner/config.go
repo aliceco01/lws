@@ -18,6 +18,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
@@ -26,6 +28,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/computedomain"
 	"sigs.k8s.io/lws/test/wrappers"
 )
 
@@ -49,8 +52,9 @@ type Config struct {
 	NodeSelector map[string]string   `json:"nodeSelector,omitempty"`
 	Tolerations  []corev1.Toleration `json:"tolerations,omitempty"`
 	// DeviceClassName is the DeviceClass the ResourceClaimTemplates of the
-	// classes that set devicesPerPod request devices from. Required when a
-	// class sets devicesPerPod.
+	// classes that set devicesPerPod request devices from, and the channels of
+	// ComputeDomains. Required when a class sets devicesPerPod or
+	// autoComputeDomain.
 	DeviceClassName string `json:"deviceClassName,omitempty"`
 	// Classes are the workload shapes, for example many small LeaderWorkerSets
 	// and a few large ones.
@@ -74,6 +78,11 @@ type Class struct {
 	// ResourceClaim for that many devices, from a ResourceClaimTemplate the
 	// runner creates for the class.
 	DevicesPerPod int64 `json:"devicesPerPod,omitempty"`
+	// AutoComputeDomain enables auto-compute-domain (KEP-1259) on the
+	// LeaderWorkerSets of the class: the controller creates a ComputeDomain
+	// for every group and gives every pod a ResourceClaim for its channel.
+	// Needs the AutoComputeDomain feature gate and the ComputeDomain CRD.
+	AutoComputeDomain bool `json:"autoComputeDomain,omitempty"`
 }
 
 // ScalePhase sets the replicas of every LeaderWorkerSet of the listed classes.
@@ -111,8 +120,8 @@ func (c *Config) validate() error {
 		if class.Count < 1 {
 			return fmt.Errorf("class %s: count must be at least 1", class.Name)
 		}
-		if class.DevicesPerPod < 0 || (class.DevicesPerPod > 0 && c.DeviceClassName == "") {
-			return fmt.Errorf("class %s: devicesPerPod must not be negative and needs deviceClassName", class.Name)
+		if class.DevicesPerPod < 0 || (len(class.claimNames()) > 0 && c.DeviceClassName == "") {
+			return fmt.Errorf("class %s: devicesPerPod must not be negative, and devicesPerPod and autoComputeDomain need deviceClassName", class.Name)
 		}
 	}
 	phases := map[string]bool{phaseCreate: true}
@@ -151,7 +160,11 @@ func (c *Config) buildLeaderWorkerSet(class Class, index int) *leaderworkerset.L
 	}
 	// The images are never pulled: the simulated nodes report the pods Ready.
 	template := &lws.Spec.LeaderWorkerTemplate
-	for _, spec := range []*corev1.PodSpec{&template.LeaderTemplate.Spec, &template.WorkerTemplate.Spec} {
+	if class.AutoComputeDomain {
+		lws.Annotations = map[string]string{leaderworkerset.AutoComputeDomainAnnotationKey: leaderworkerset.AutoComputeDomainEnabled}
+	}
+	for _, pod := range []*corev1.PodTemplateSpec{template.LeaderTemplate, &template.WorkerTemplate} {
+		spec := &pod.Spec
 		spec.NodeSelector = c.NodeSelector
 		spec.Tolerations = c.Tolerations
 		if class.DevicesPerPod > 0 {
@@ -160,18 +173,43 @@ func (c *Config) buildLeaderWorkerSet(class Class, index int) *leaderworkerset.L
 				spec.Containers[i].Resources.Claims = []corev1.ResourceClaim{{Name: claimName}}
 			}
 		}
+		if class.AutoComputeDomain {
+			// The simulated nodes have no nvidia.com/gpu to detect the
+			// containers by, so the template names the ones that get the
+			// channel of the ComputeDomain.
+			names := make([]string, 0, len(spec.Containers))
+			for _, container := range spec.Containers {
+				names = append(names, container.Name)
+			}
+			pod.Annotations = map[string]string{leaderworkerset.ComputeDomainContainersAnnotationKey: strings.Join(names, ",")}
+		}
 	}
 	return lws
 }
 
-// usesDevices reports whether a class of the config sets devicesPerPod.
-func (c *Config) usesDevices() bool {
-	for _, class := range c.Classes {
-		if class.DevicesPerPod > 0 {
-			return true
-		}
+// claimNames returns the names of the ResourceClaims every pod of the class
+// has: its own devices, and the channel of the ComputeDomain of its group.
+func (c Class) claimNames() []string {
+	var names []string
+	if c.DevicesPerPod > 0 {
+		names = append(names, claimName)
 	}
-	return false
+	if c.AutoComputeDomain {
+		names = append(names, computedomain.ChannelClaimName)
+	}
+	return names
+}
+
+// usesDevices reports whether a class of the config gives its pods
+// ResourceClaims, with devicesPerPod or autoComputeDomain.
+func (c *Config) usesDevices() bool {
+	return slices.ContainsFunc(c.Classes, func(class Class) bool { return len(class.claimNames()) > 0 })
+}
+
+// usesComputeDomains reports whether a class of the config sets
+// autoComputeDomain.
+func (c *Config) usesComputeDomains() bool {
+	return slices.ContainsFunc(c.Classes, func(class Class) bool { return class.AutoComputeDomain })
 }
 
 func resourceClaimTemplateName(class Class) string {
@@ -181,8 +219,14 @@ func resourceClaimTemplateName(class Class) string {
 // buildResourceClaimTemplate generates the template the pods of a class that
 // sets devicesPerPod get their ResourceClaims from.
 func (c *Config) buildResourceClaimTemplate(class Class) *resourcev1.ResourceClaimTemplate {
+	return c.deviceClaimTemplate(c.Namespace, resourceClaimTemplateName(class), class.DevicesPerPod)
+}
+
+// deviceClaimTemplate returns a ResourceClaimTemplate whose claims request
+// count devices of the DeviceClass of the config.
+func (c *Config) deviceClaimTemplate(namespace, name string, count int64) *resourcev1.ResourceClaimTemplate {
 	return &resourcev1.ResourceClaimTemplate{
-		ObjectMeta: metav1.ObjectMeta{Name: resourceClaimTemplateName(class), Namespace: c.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: resourcev1.ResourceClaimTemplateSpec{
 			Spec: resourcev1.ResourceClaimSpec{
 				Devices: resourcev1.DeviceClaim{
@@ -191,7 +235,7 @@ func (c *Config) buildResourceClaimTemplate(class Class) *resourcev1.ResourceCla
 						Exactly: &resourcev1.ExactDeviceRequest{
 							DeviceClassName: c.DeviceClassName,
 							AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
-							Count:           class.DevicesPerPod,
+							Count:           count,
 						},
 					}},
 				},
