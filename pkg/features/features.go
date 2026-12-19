@@ -40,6 +40,13 @@ const (
 	// Enables automatic NVIDIA DRA ComputeDomain lifecycle management and pod
 	// resourceClaims injection via auto-compute-domain annotations.
 	AutoComputeDomain featuregate.Feature = "AutoComputeDomain"
+
+	// owner: @aliceco01
+	//
+	// Leaves group level exclusive placement to kube-scheduler for a
+	// LeaderWorkerSet with a PodGroup per replica. Requires the
+	// PodGroupTopologySpread feature gate in kube-apiserver and kube-scheduler.
+	NativeExclusivePlacement featuregate.Feature = "NativeExclusivePlacement"
 )
 
 func init() {
@@ -55,6 +62,8 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	WorkloadAwareScheduling: {Default: false, PreRelease: featuregate.Alpha},
 
 	AutoComputeDomain: {Default: false, PreRelease: featuregate.Alpha},
+
+	NativeExclusivePlacement: {Default: false, PreRelease: featuregate.Alpha},
 }
 
 func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) {

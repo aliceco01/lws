@@ -2538,8 +2538,13 @@ func buildLeaderPodTemplateApplyConfiguration(lws *leaderworkerset.LeaderWorkerS
 	})
 	podAnnotations := make(map[string]string)
 	podAnnotations[leaderworkerset.SizeAnnotationKey] = strconv.Itoa(int(*lws.Spec.LeaderWorkerTemplate.Size))
+	// The pod webhook injects the exclusive affinity from this annotation, and
+	// the pod controller holds the workers back on it. Neither is wanted when
+	// kube-scheduler enforces the placement on the PodGroup.
 	if topologyKey, ok := utils.ExclusiveTopologyKey(lws); ok {
-		podAnnotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
+		if _, native := schedulerprovider.NativeExclusiveTopologyKey(lws); !native {
+			podAnnotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
+		}
 	}
 	if lws.Spec.LeaderWorkerTemplate.SubGroupPolicy != nil {
 		podAnnotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey] = string(ptr.Deref(lws.Spec.LeaderWorkerTemplate.SubGroupPolicy.Type, leaderworkerset.SubGroupPolicyTypeLeaderWorker))

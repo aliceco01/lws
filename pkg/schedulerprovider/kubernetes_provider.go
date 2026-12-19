@@ -317,7 +317,7 @@ func (p *KubernetesProvider) ensurePodGroups(ctx context.Context, lws *leaderwor
 			}
 		} else if !apierrors.IsNotFound(err) {
 			return workloadAPIError(ReasonPodGroupCreateFailed, fmt.Errorf("get PodGroup %s: %w", key, err))
-		} else if err := p.client.Create(ctx, podGroup); err != nil {
+		} else if err := createPodGroup(ctx, p.client, podGroup, exclusiveTopologySpread(lws, group.exclusiveTopologyKey)); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
 				return workloadAPIError(ReasonPodGroupCreateFailed, fmt.Errorf("create PodGroup %s/%s: %w", podGroup.Namespace, name, err))
 			}
@@ -346,6 +346,9 @@ type desiredPodGroup struct {
 	// the template minimum is used instead, and an existing per-replica
 	// PodGroup keeps its minimum.
 	gangMinCount *int32
+	// exclusiveTopologyKey, when set, gives the PodGroup a topology domain of
+	// its own among the replica PodGroups of the LeaderWorkerSet.
+	exclusiveTopologyKey string
 }
 
 func desiredPodGroups(lws *leaderworkerset.LeaderWorkerSet, replicas int32, _ string) ([]desiredPodGroup, error) {
@@ -456,10 +459,12 @@ func replicaPodGroups(lws *leaderworkerset.LeaderWorkerSet, mode SchedulingMode,
 		labels := basePodGroupLabels(lws, mode)
 		labels[leaderworkerset.GroupIndexLabelKey] = groupIndex
 		labels[leaderworkerset.RevisionKey] = revision
+		exclusiveTopologyKey, _ := NativeExclusiveTopologyKey(lws)
 		return []desiredPodGroup{{
-			name:         kubernetesRuntimeName(workloadName, groupIndex, revision),
-			templateName: replicaWorkloadTemplateName,
-			labels:       labels,
+			name:                 kubernetesRuntimeName(workloadName, groupIndex, revision),
+			templateName:         replicaWorkloadTemplateName,
+			labels:               labels,
+			exclusiveTopologyKey: exclusiveTopologyKey,
 		}}
 	}
 	groups := make([]desiredPodGroup, 0, 2)
@@ -495,6 +500,7 @@ func updateMutablePodGroupFields(ctx context.Context, c client.Client, current, 
 	currentOwner := metav1.GetControllerOf(current)
 	desiredOwner := metav1.GetControllerOf(desired)
 	ownerMatches := controllerReferencesEqual(currentOwner, desiredOwner)
+	original := current.DeepCopy()
 	currentSpec := current.Spec.DeepCopy()
 	desiredSpec := desired.Spec.DeepCopy()
 	if desiredSpec.PriorityClassName == "" {
@@ -513,6 +519,13 @@ func updateMutablePodGroupFields(ctx context.Context, c client.Client, current, 
 	}
 	defaultDisruptionMode(currentSpec)
 	defaultDisruptionMode(desiredSpec)
+	// A PodGroup created with topologySpread reads back with constraints that
+	// have none of the fields this type knows, see createPodGroup.
+	for _, spec := range []*schedulingv1beta1.PodGroupSpec{currentSpec, desiredSpec} {
+		if spec.SchedulingConstraints != nil && len(spec.SchedulingConstraints.Topology) == 0 {
+			spec.SchedulingConstraints = nil
+		}
+	}
 	var changed bool
 	if minCount != minCountImmutable && currentSpec.SchedulingPolicy.Gang != nil && desiredSpec.SchedulingPolicy.Gang != nil {
 		if minCount == minCountUpdate && currentSpec.SchedulingPolicy.Gang.MinCount != desiredSpec.SchedulingPolicy.Gang.MinCount {
@@ -537,7 +550,9 @@ func updateMutablePodGroupFields(ctx context.Context, c client.Client, current, 
 		changed = true
 	}
 	if changed {
-		if err := c.Update(ctx, current); err != nil {
+		// A patch keeps the fields that the PodGroup type does not have yet,
+		// see createPodGroup.
+		if err := c.Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 			return fmt.Errorf("update mutable PodGroup fields for %s/%s: %w", current.Namespace, current.Name, err)
 		}
 	}
