@@ -18,8 +18,11 @@ package schedulerprovider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -70,9 +73,20 @@ func exclusiveTopologySpread(lws *leaderworkerset.LeaderWorkerSet, topologyKey s
 	}}
 }
 
+// errTopologySpreadDropped reports that the API server stored a PodGroup
+// without the topologySpread constraints it was created with.
+var errTopologySpreadDropped = errors.New("the API server dropped spec.schedulingConstraints.topologySpread, is the PodGroupTopologySpread feature gate enabled")
+
 // createPodGroup creates podGroup with topologySpread in its scheduling
 // constraints. The field is not in k8s.io/api yet, so a PodGroup that has it is
 // created as unstructured.
+//
+// An API server that does not know the field, or has its feature gate
+// disabled, drops it without an error. Pods of such a PodGroup would be
+// scheduled without the exclusive placement and without the affinity that
+// replaces it, so this is an error and the leader stays gated. The PodGroup is
+// left in place: its leader pod refers to it, so a delete would only leave it
+// terminating, and verifyTopologySpread reports it on later reconciles.
 func createPodGroup(ctx context.Context, c client.Client, podGroup *schedulingv1beta1.PodGroup, topologySpread []any) error {
 	if len(topologySpread) == 0 {
 		return c.Create(ctx, podGroup)
@@ -86,5 +100,31 @@ func createPodGroup(ctx context.Context, c client.Client, podGroup *schedulingv1
 	}
 	u := &unstructured.Unstructured{Object: content}
 	u.SetGroupVersionKind(schedulingv1beta1.SchemeGroupVersion.WithKind("PodGroup"))
-	return c.Create(ctx, u)
+	if err := c.Create(ctx, u); err != nil {
+		return err
+	}
+	if stored, _, _ := unstructured.NestedSlice(u.Object, "spec", "schedulingConstraints", "topologySpread"); !equality.Semantic.DeepEqual(stored, topologySpread) {
+		return errTopologySpreadDropped
+	}
+	return nil
+}
+
+// verifyTopologySpread reports an existing PodGroup that does not have the
+// wanted topologySpread constraints: one created before exclusive placement was
+// handed to kube-scheduler, or stored by an API server that dropped the field.
+// The typed client cannot see the field, so the PodGroup is read again as
+// unstructured, which is a live read.
+func (p *KubernetesProvider) verifyTopologySpread(ctx context.Context, podGroup *schedulingv1beta1.PodGroup, topologySpread []any) error {
+	if len(topologySpread) == 0 {
+		return nil
+	}
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(schedulingv1beta1.SchemeGroupVersion.WithKind("PodGroup"))
+	if err := p.client.Get(ctx, client.ObjectKeyFromObject(podGroup), u); err != nil {
+		return err
+	}
+	if stored, _, _ := unstructured.NestedSlice(u.Object, "spec", "schedulingConstraints", "topologySpread"); !equality.Semantic.DeepEqual(stored, topologySpread) {
+		return fmt.Errorf("PodGroup %s/%s does not have the exclusive placement of its group in spec.schedulingConstraints.topologySpread", podGroup.Namespace, podGroup.Name)
+	}
+	return nil
 }

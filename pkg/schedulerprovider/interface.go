@@ -54,8 +54,11 @@ const (
 	ReasonInvalidSchedulingConfiguration = "InvalidSchedulingConfiguration"
 	ReasonWorkloadCreateFailed           = "WorkloadCreateFailed"
 	ReasonPodGroupCreateFailed           = "PodGroupCreateFailed"
-	ReasonParentWorkloadNotReady         = "ParentWorkloadNotReady"
-	ReasonPodGroupCleanupBlocked         = "PodGroupCleanupBlocked"
+	// ReasonExclusivePlacementNotEnforced reports a PodGroup that should carry
+	// the exclusive placement of its group and does not.
+	ReasonExclusivePlacementNotEnforced = "ExclusivePlacementNotEnforced"
+	ReasonParentWorkloadNotReady        = "ParentWorkloadNotReady"
+	ReasonPodGroupCleanupBlocked        = "PodGroupCleanupBlocked"
 )
 
 // ReconcileError carries a stable LWS condition reason without hiding the

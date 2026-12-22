@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -125,13 +126,33 @@ func TestNativeExclusivePlacementPodGroup(t *testing.T) {
 				assert.ErrorContains(t, errs.ToAggregate(), "cannot be combined with exclusive topology")
 			}
 
-			var created []client.Object
+			// The fake client stores a PodGroup through its typed form, which
+			// drops topologySpread like an API server that does not know the
+			// field. These interceptors keep the field, like one that does.
+			created := map[string]client.Object{}
 			fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if obj.GetObjectKind().GroupVersionKind().Kind == "PodGroup" {
-						created = append(created, obj.DeepCopyObject().(client.Object))
+					if obj.GetObjectKind().GroupVersionKind().Kind != "PodGroup" {
+						return createWithGeneratedUID(ctx, c, obj, opts...)
 					}
-					return createWithGeneratedUID(ctx, c, obj, opts...)
+					stored := obj.DeepCopyObject().(client.Object)
+					if err := createWithGeneratedUID(ctx, c, stored, opts...); err != nil {
+						return err
+					}
+					obj.SetUID(stored.GetUID())
+					created[obj.GetName()] = obj.DeepCopyObject().(client.Object)
+					return nil
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					u, isUnstructured := obj.(*unstructured.Unstructured)
+					if kept, ok := created[key.Name].(*unstructured.Unstructured); isUnstructured && ok {
+						spread, _, _ := unstructured.NestedSlice(kept.Object, "spec", "schedulingConstraints", "topologySpread")
+						return unstructured.SetNestedSlice(u.Object, spread, "spec", "schedulingConstraints", "topologySpread")
+					}
+					return nil
 				},
 			}).Build()
 			provider := NewKubernetesProvider(fakeClient)
@@ -178,4 +199,61 @@ func TestNativeExclusivePlacementPodGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An API server that drops topologySpread is reported on the create and on
+// every later reconcile of the gated leader.
+func TestNativeExclusivePlacementDroppedField(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.NativeExclusivePlacement, true)
+	ctx := context.Background()
+	lws := exclusiveScheduledLWS()
+	// The fake client stores the PodGroup without the field. Like an API
+	// server, it must also answer the create without it.
+	fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := createWithGeneratedUID(ctx, c, obj, opts...); err != nil {
+				return err
+			}
+			if u, ok := obj.(*unstructured.Unstructured); ok {
+				unstructured.RemoveNestedField(u.Object, "spec", "schedulingConstraints", "topologySpread")
+			}
+			return nil
+		},
+	}).Build()
+	provider := NewKubernetesProvider(fakeClient)
+	require.NoError(t, provider.ReconcileScheduling(ctx, lws, 2, "revision-1"))
+
+	leader := ordinalLeaderPod(lws, "0")
+	leader.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: leaderworkerset.GroupReplacementSchedulingGate}}
+	err := provider.CreatePodGroupIfNotExists(ctx, lws, leader)
+	require.ErrorIs(t, err, errTopologySpreadDropped)
+	assert.Equal(t, ReasonExclusivePlacementNotEnforced, ReconcileErrorReason(err))
+
+	err = provider.CreatePodGroupIfNotExists(ctx, lws, leader)
+	require.Error(t, err)
+	assert.Equal(t, ReasonExclusivePlacementNotEnforced, ReconcileErrorReason(err))
+}
+
+// A PodGroup that was created without the constraint is reported instead of
+// being taken for one that enforces the placement.
+func TestNativeExclusivePlacementExistingPodGroup(t *testing.T) {
+	ctx := context.Background()
+	lws := exclusiveScheduledLWS()
+	fakeClient := newKubernetesFakeClientBuilder().Build()
+	provider := NewKubernetesProvider(fakeClient)
+	require.NoError(t, provider.ReconcileScheduling(ctx, lws, 2, "revision-1"))
+
+	// Without the feature gate the placement policy is not a reason to reject
+	// the PodGroup here, validation rejects the LeaderWorkerSet instead.
+	require.NoError(t, provider.CreatePodGroupIfNotExists(ctx, lws, ordinalLeaderPod(lws, "0")))
+
+	features.SetFeatureGateDuringTest(t, features.NativeExclusivePlacement, true)
+	// The PodGroups of a leader that was admitted are not checked again.
+	require.NoError(t, provider.CreatePodGroupIfNotExists(ctx, lws, ordinalLeaderPod(lws, "0")))
+
+	gatedLeader := ordinalLeaderPod(lws, "0")
+	gatedLeader.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: leaderworkerset.GroupReplacementSchedulingGate}}
+	err := provider.CreatePodGroupIfNotExists(ctx, lws, gatedLeader)
+	require.Error(t, err)
+	assert.Equal(t, ReasonExclusivePlacementNotEnforced, ReconcileErrorReason(err))
 }

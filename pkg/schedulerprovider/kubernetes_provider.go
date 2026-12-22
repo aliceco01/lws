@@ -18,6 +18,7 @@ package schedulerprovider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"reflect"
@@ -315,9 +316,15 @@ func (p *KubernetesProvider) ensurePodGroups(ctx context.Context, lws *leaderwor
 			if err := updateMutablePodGroupFields(ctx, p.client, existing, podGroup, minCount); err != nil {
 				return NewReconcileError(ReasonInvalidSchedulingConfiguration, err)
 			}
+			if err := p.verifyTopologySpread(ctx, existing, exclusiveTopologySpread(lws, group.exclusiveTopologyKey)); err != nil {
+				return NewReconcileError(ReasonExclusivePlacementNotEnforced, err)
+			}
 		} else if !apierrors.IsNotFound(err) {
 			return workloadAPIError(ReasonPodGroupCreateFailed, fmt.Errorf("get PodGroup %s: %w", key, err))
 		} else if err := createPodGroup(ctx, p.client, podGroup, exclusiveTopologySpread(lws, group.exclusiveTopologyKey)); err != nil {
+			if errors.Is(err, errTopologySpreadDropped) {
+				return NewReconcileError(ReasonExclusivePlacementNotEnforced, err)
+			}
 			if !apierrors.IsAlreadyExists(err) {
 				return workloadAPIError(ReasonPodGroupCreateFailed, fmt.Errorf("create PodGroup %s/%s: %w", podGroup.Namespace, name, err))
 			}
@@ -329,6 +336,9 @@ func (p *KubernetesProvider) ensurePodGroups(ctx context.Context, lws *leaderwor
 			}
 			if err := updateMutablePodGroupFields(ctx, p.client, existing, podGroup, minCount); err != nil {
 				return NewReconcileError(ReasonInvalidSchedulingConfiguration, err)
+			}
+			if err := p.verifyTopologySpread(ctx, existing, exclusiveTopologySpread(lws, group.exclusiveTopologyKey)); err != nil {
+				return NewReconcileError(ReasonExclusivePlacementNotEnforced, err)
 			}
 		}
 	}
