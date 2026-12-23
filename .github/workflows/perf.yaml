@@ -1,7 +1,6 @@
 name: Scratch WAS e2e
 on:
-  push:
-    branches: ["scratch/podgroup-unschedulable-e2e"]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
