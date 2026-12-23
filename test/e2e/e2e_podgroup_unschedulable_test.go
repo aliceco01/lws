@@ -265,8 +265,17 @@ var _ = ginkgo.Describe("PodGroup scheduling results", ginkgo.Label("WorkloadAwa
 
 		ginkgo.By("waiting for the binding error, then for the retry to be unschedulable")
 		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(podScheduled(getPod(g, lws.Name+"-0")).Message).To(gomega.ContainSubstring("provisioning failed"))
-		}, timeout, 50*time.Millisecond).Should(gomega.Succeed())
+			// The pod shows this error only until its next attempt.
+			events := &corev1.EventList{}
+			g.Expect(k8sClient.List(ctx, events, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			var notes []string
+			for _, event := range events.Items {
+				if event.InvolvedObject.Name == lws.Name+"-0" && event.Reason == "FailedScheduling" {
+					notes = append(notes, event.Message)
+				}
+			}
+			g.Expect(notes).To(gomega.ContainElement(gomega.ContainSubstring("provisioning failed")))
+		}, timeout, interval).Should(gomega.Succeed())
 		assertRetryFailed := func(g gomega.Gomega) {
 			condition := podScheduled(getPod(g, lws.Name+"-0"))
 			g.Expect(condition.Reason).To(gomega.Equal(corev1.PodReasonUnschedulable))
