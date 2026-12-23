@@ -1,0 +1,75 @@
+name: Scratch WAS e2e
+on:
+  push:
+    branches: ["scratch/podgroup-unschedulable-e2e"]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: patched, new specs
+          specs: "--focus=PodGroup.scheduling.results"
+        - name: patched, existing WAS specs
+          specs: "--skip=PodGroup.scheduling.results"
+        # The same specs against the controller without the change have to fail.
+        - name: control, new specs on upstream code
+          specs: "--focus=PodGroup.scheduling.results"
+          control: "true"
+    env:
+      BASE: 422395a9332538c7b0f2c57cb1f371aaeb97e979
+      IMG: us-central1-docker.pkg.dev/k8s-staging-images/lws:e2e
+      ARTIFACTS: ${{ github.workspace }}/artifacts
+    steps:
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  #v5.0.1
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  #v6.4.0
+      with:
+        go-version: 1.27
+    - name: Use upstream controller code
+      if: matrix.control == 'true'
+      run: rm -rf pkg && git checkout "$BASE" -- pkg && git status --short
+    - name: Build
+      run: |
+        make manifests
+        make -j3 kustomize ginkgo kind-image-build
+    - name: Run e2e
+      id: e2e
+      continue-on-error: ${{ matrix.control == 'true' }}
+      env:
+        SCHEDULER_PROVIDER: kubernetes
+        E2E_KIND_VERSION: kindest/node:v1.37.0
+        KIND_CLUSTER_NAME: kind
+        USE_EXISTING_CLUSTER: "false"
+        KUBECTL: kubectl
+      run: |
+        mkdir -p "$ARTIFACTS"
+        KIND="$PWD/bin/kind" KUSTOMIZE="$PWD/bin/kustomize" GINKGO="$PWD/bin/ginkgo ${{ matrix.specs }}" IMAGE_TAG="$IMG" ./hack/e2e-test.sh
+    - name: Check which specs the control fails
+      if: matrix.control == 'true'
+      run: |
+        python3 - <<'PY'
+        import os, sys, xml.etree.ElementTree as ET
+        want = {"counts a replica whose worker gang": "failed",
+                "stops counting a leader that failed once": "failed",
+                "known limit": "failed",
+                "does not count a gang below minCount": "passed"}
+        got = {}
+        for case in ET.parse(os.path.join(os.environ["ARTIFACTS"], "junit.xml")).iter("testcase"):
+            for key in want:
+                if key in case.get("name"):
+                    got[key] = case.get("status")
+        print(got)
+        sys.exit(got != want)
+        PY
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.control == 'true' && 'control' || (contains(matrix.specs, 'focus') && 'patched-new' || 'patched-existing') }}
+        path: artifacts
