@@ -741,7 +741,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		} else {
 			// Old groups keep their original size during a rollout that changes it.
 			groupSize := podGroupSize(&pod, int32(podGroupSize(&leader, ptr.Deref(leaderWorkerSet.Spec.LeaderWorkerTemplate.Size, 1))))
-			startState, unschedulablePod, err := r.groupStartState(ctx, leader, pod, groupSize)
+			startState, unschedulablePod, err := r.groupStartState(ctx, &leaderWorkerSet, leader, pod, groupSize)
 			if err != nil {
 				return false, ctrl.Result{}, err
 			}
@@ -1752,7 +1752,7 @@ const (
 // groupStartState returns the start state of the leader's group and, for
 // groupUnschedulable, the name of a member the scheduler could not place. pod
 // is the member being reconciled.
-func (r *PodReconciler) groupStartState(ctx context.Context, leader, pod corev1.Pod, groupSize int) (groupStartState, string, error) {
+func (r *PodReconciler) groupStartState(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader, pod corev1.Pod, groupSize int) (groupStartState, string, error) {
 	groupIndex := leader.Labels[leaderworkerset.GroupIndexLabelKey]
 	lwsName := leader.Labels[leaderworkerset.SetNameLabelKey]
 
@@ -1801,11 +1801,29 @@ func (r *PodReconciler) groupStartState(ctx context.Context, leader, pod corev1.
 		members = append(members, pod)
 	}
 
-	state, unschedulablePod := groupStartStateForPods(members, groupSize)
+	state, unschedulablePod := groupStartStateForPods(members, groupSize, schedulerprovider.ReplicaScheduling{})
+	provider, ok := r.SchedulerProvider.(*schedulerprovider.KubernetesProvider)
+	if state == groupStarted || !ok {
+		return state, unschedulablePod, nil
+	}
+	// The PodGroups can only tell a starting group from an unschedulable one,
+	// so a started group is decided without them, and a failed read keeps the
+	// state the pods give.
+	scheduling, err := provider.ReplicaScheduling(ctx, lws, &leader)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Reading the PodGroups of a replica", "leader", klog.KObj(&leader))
+		return state, unschedulablePod, nil
+	}
+	state, unschedulablePod = groupStartStateForPods(members, groupSize, scheduling)
 	return state, unschedulablePod, nil
 }
 
-func groupStartStateForPods(members []corev1.Pod, groupSize int) (groupStartState, string) {
+// groupStartStateForPods returns the start state of a group from its members
+// and, for groupUnschedulable, the name of a member the scheduler could not
+// place. scheduling tells a member that the scheduler admitted with its
+// PodGroup and is binding from one it could not place. It never changes
+// whether the group is started.
+func groupStartStateForPods(members []corev1.Pod, groupSize int, scheduling schedulerprovider.ReplicaScheduling) (groupStartState, string) {
 	state := groupStarted
 	// Missing members mean the group is still being created. That includes a
 	// gated leader, whose worker StatefulSet does not exist until admission, so
@@ -1813,11 +1831,15 @@ func groupStartStateForPods(members []corev1.Pod, groupSize int) (groupStartStat
 	if groupSize != len(members) {
 		state = groupStarting
 	}
-	for _, member := range members {
-		if podutils.PodUnschedulable(member) {
+	for i := range members {
+		member := &members[i]
+		pending := member.Status.Phase == corev1.PodPending
+		switch {
+		case scheduling.StaleUnschedulable(member):
+			state = groupStarting
+		case podutils.PodUnschedulable(*member) || (pending && scheduling.PodGroupUnschedulable(member)):
 			return groupUnschedulable, member.Name
-		}
-		if member.Status.Phase == corev1.PodPending {
+		case pending:
 			state = groupStarting
 		}
 	}

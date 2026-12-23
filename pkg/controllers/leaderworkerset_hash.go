@@ -552,7 +552,7 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		if countUpdatedLeaders && pod.DeletionTimestamp == nil && !podutils.PodTerminal(*pod) && revisionutils.GetRevisionKey(pod) == revisionKey {
 			updatedReplicas++
 		}
-		if pod.DeletionTimestamp == nil && podutils.PodUnschedulable(*pod) {
+		if pod.DeletionTimestamp == nil && r.replicaUnschedulable(ctx, lws, pod) {
 			unschedulableGroupCount++
 		}
 		if deployRevision != "" {

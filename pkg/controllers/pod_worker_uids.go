@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	podutils "sigs.k8s.io/lws/pkg/utils/pod"
 	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 )
@@ -77,7 +78,7 @@ func (r *PodReconciler) recordWorkerUIDs(ctx context.Context, leader *corev1.Pod
 			return nil
 		}
 	}
-	state, _ := groupStartStateForPods(append(workers, *leader), wantWorkers+1)
+	state, _ := groupStartStateForPods(append(workers, *leader), wantWorkers+1, schedulerprovider.ReplicaScheduling{})
 	started := state == groupStarted
 	if afterStart && !started {
 		return nil

@@ -135,15 +135,27 @@ the blocking constraint lets kube-scheduler retry the whole gang.
 placement once. It is not current replica health; use the LeaderWorkerSet
 `Available`/`Progressing` conditions and pod readiness for that.
 
-While kube-scheduler cannot place a replica's leader, the LeaderWorkerSet
-`Progressing` condition has reason `GroupUnschedulable` and reports how many
-replicas cannot be scheduled:
+While kube-scheduler cannot place a replica, the LeaderWorkerSet `Progressing`
+condition has reason `GroupUnschedulable` and reports how many replicas cannot
+be scheduled:
 
 ```shell
 kubectl get lws <name> \
   -o jsonpath='{.status.conditions[?(@.type=="Progressing")].message}'
 ```
 
-Only leaders are counted. When the leader is placed and only workers are
-waiting, for example with a separate worker gang, check the worker pods and the
+A replica is counted when its leader has `PodScheduled=False` with reason
+`Unschedulable`, or when one of its PodGroups has
+`PodGroupInitiallyScheduled=False` with reason `Unschedulable`. The second case
+covers a worker gang at the role level that cannot be placed while the leader
+can. kube-scheduler can set `PodGroupInitiallyScheduled=True` before the
+Binding of the leader updates `PodScheduled`. A leader marked unschedulable
+before that is not counted when the PodGroup needs every member placed, which
+is the case at the role level and with the default `gang.minCount` at the
+replica level.
+
+At the whole-LWS level the replicas share one PodGroup, so only leaders are
+counted. `PodGroupInitiallyScheduled` also reports only the first placement of a
+PodGroup. When a placed replica later waits on its workers, for example when a
+worker is replaced without recreating the group, check the worker pods and the
 `GroupUnschedulable` events instead.

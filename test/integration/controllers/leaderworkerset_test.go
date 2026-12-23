@@ -25,6 +25,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -3639,6 +3641,143 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", func() {
 			},
 		}),
 	) // end of DescribeTable
+
+	// With the kubernetes provider, the PodGroups of a replica also decide
+	// whether it counts as unschedulable, workers included. envtest runs no
+	// kube-scheduler, so the tests write the conditions that it would write.
+	ginkgo.Context("GroupUnschedulable with replica PodGroups", func() {
+		var ns *corev1.Namespace
+
+		ginkgo.BeforeEach(func() {
+			ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "lws-podgroup-status-"}}
+			gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(testing.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		})
+
+		// createAdmittedReplica creates lws, of one replica, and its leader pod as
+		// the pod webhook admits it, waits until the replica's PodGroups exist
+		// and the leader is admitted, and returns the PodGroup names by role.
+		// The replica PodGroup has no role.
+		createAdmittedReplica := func(lws *leaderworkerset.LeaderWorkerSet, podGroups int) map[string]string {
+			gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+			var leaderSts appsv1.StatefulSet
+			testing.GetLeaderStatefulset(ctx, lws, k8sClient, &leaderSts)
+			persisted := &leaderworkerset.LeaderWorkerSet{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), persisted)).To(gomega.Succeed())
+			gomega.Expect(testing.CreateLeaderPodsWithInjectFn(ctx, leaderSts, k8sClient, persisted, 0, 1, func(pod *corev1.Pod) {
+				for key, value := range leaderSts.Spec.Template.Annotations {
+					pod.Annotations[key] = value
+				}
+				pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: leaderworkerset.GroupReplacementSchedulingGate}}
+				gomega.Expect(schedulerprovider.NewKubernetesProvider(k8sClient).InjectPodGroupMetadata(pod)).To(gomega.Succeed())
+			})).To(gomega.Succeed())
+
+			names := make(map[string]string, podGroups)
+			gomega.Eventually(func(g gomega.Gomega) {
+				groups := &schedulingv1beta1.PodGroupList{}
+				g.Expect(k8sClient.List(ctx, groups, client.InNamespace(lws.Namespace), client.MatchingLabels{
+					leaderworkerset.SetNameLabelKey: lws.Name,
+				})).To(gomega.Succeed())
+				g.Expect(groups.Items).To(gomega.HaveLen(podGroups))
+				for _, group := range groups.Items {
+					names[group.Labels[schedulerprovider.PodGroupRoleLabelKey]] = group.Name
+				}
+				var leader corev1.Pod
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: lws.Namespace, Name: lws.Name + "-0"}, &leader)).To(gomega.Succeed())
+				g.Expect(leader.Spec.SchedulingGates).To(gomega.BeEmpty())
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+			return names
+		}
+		// setInitiallyScheduled writes PodGroupInitiallyScheduled as kube-scheduler
+		// does.
+		setInitiallyScheduled := func(name string, status metav1.ConditionStatus, reason string, at time.Time) {
+			gomega.Eventually(func() error {
+				var group schedulingv1beta1.PodGroup
+				if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: name}, &group); err != nil {
+					return err
+				}
+				meta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
+					Type:               schedulingv1beta1.PodGroupInitiallyScheduled,
+					Status:             status,
+					Reason:             reason,
+					Message:            "written by the test",
+					LastTransitionTime: metav1.NewTime(at),
+				})
+				return k8sClient.Status().Update(ctx, &group)
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		}
+		// setLeaderStatus gives the leader pod of lws phase and conditions.
+		setLeaderStatus := func(lws *leaderworkerset.LeaderWorkerSet, phase corev1.PodPhase, conditions ...corev1.PodCondition) {
+			gomega.Eventually(func() error {
+				var leader corev1.Pod
+				if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: lws.Name + "-0"}, &leader); err != nil {
+					return err
+				}
+				leader.Status.Phase = phase
+				leader.Status.Conditions = conditions
+				return k8sClient.Status().Update(ctx, &leader)
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		}
+		// unschedulableSince is the condition kube-scheduler writes on a pod it
+		// fails to place. It stays while the pod is assumed.
+		unschedulableSince := func(at time.Time) corev1.PodCondition {
+			return corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, LastTransitionTime: metav1.NewTime(at)}
+		}
+		// expectOneUnschedulableReplica waits for the Progressing reason to report
+		// the one replica of lws as unschedulable.
+		expectOneUnschedulableReplica := func(lws *leaderworkerset.LeaderWorkerSet) {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var current leaderworkerset.LeaderWorkerSet
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current)).To(gomega.Succeed())
+				progressing := meta.FindStatusCondition(current.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing))
+				g.Expect(progressing).NotTo(gomega.BeNil())
+				g.Expect(progressing.Status).To(gomega.Equal(metav1.ConditionTrue))
+				g.Expect(progressing.Reason).To(gomega.Equal("GroupUnschedulable"))
+				g.Expect(progressing.Message).To(gomega.Equal("1 replica(s) cannot be scheduled"))
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		}
+
+		ginkgo.It("counts a replica whose worker gang cannot be placed while its leader is not marked", func() {
+			lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(1).Size(3).Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+				Replica: &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+					Leader: &leaderworkerset.LeaderWorkerSetLeaderScheduling{
+						SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{Basic: &schedulingv1alpha3.WorkloadPodGroupBasicSchedulingPolicy{}},
+					},
+					Worker: &leaderworkerset.LeaderWorkerSetWorkerScheduling{
+						SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{}},
+					},
+				},
+			}
+			podGroups := createAdmittedReplica(lws, 2)
+			testing.ExpectLeaderWorkerSetProgressing(ctx, k8sClient, lws, "Replicas are progressing")
+
+			setInitiallyScheduled(podGroups["worker"], metav1.ConditionFalse, schedulingv1beta1.PodGroupReasonUnschedulable, time.Now())
+			expectOneUnschedulableReplica(lws)
+
+			// The reason follows the PodGroup without any pod or StatefulSet change.
+			setInitiallyScheduled(podGroups["worker"], metav1.ConditionTrue, "Scheduled", time.Now())
+			testing.ExpectLeaderWorkerSetProgressing(ctx, k8sClient, lws, "Replicas are progressing")
+		})
+
+		ginkgo.It("stops counting a leader marked unschedulable before its PodGroup admitted the replica", func() {
+			lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(1).Size(3).Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{}
+			podGroups := createAdmittedReplica(lws, 1)
+
+			admittedAt := time.Now()
+			setLeaderStatus(lws, corev1.PodPending, unschedulableSince(admittedAt.Add(-time.Minute)))
+			expectOneUnschedulableReplica(lws)
+
+			// kube-scheduler admits the gang right after it assumes the members,
+			// before the Binding of the leader replaces its PodScheduled condition.
+			setInitiallyScheduled(podGroups[""], metav1.ConditionTrue, "Scheduled", admittedAt)
+			testing.ExpectLeaderWorkerSetProgressing(ctx, k8sClient, lws, "Replicas are progressing")
+		})
+	})
 
 	ginkgo.It("releases restart-budget finalizers during LWS deletion without clearing the budget", func() {
 		ctx := context.Background()

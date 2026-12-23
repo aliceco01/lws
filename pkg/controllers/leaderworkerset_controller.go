@@ -1417,7 +1417,7 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 		}
 		podTerminating := pod.DeletionTimestamp != nil || r.pendingDeletes.isPending(client.ObjectKeyFromObject(&pod), pod.UID)
 		// Surge leaders count too: one that cannot be scheduled stalls the rollout.
-		if index < leaderReplicas && !podTerminating && podutils.PodUnschedulable(pod) {
+		if index < leaderReplicas && !podTerminating && r.replicaUnschedulable(ctx, lws, &pod) {
 			unschedulableGroupCount++
 		}
 		degraded := pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true"
@@ -2743,6 +2743,26 @@ func makeCondition(conditionType leaderworkerset.LeaderWorkerSetConditionType, l
 		Message:            message,
 	}
 	return condition
+}
+
+// replicaUnschedulable reports whether kube-scheduler could not place the
+// replica led by leader. With the kubernetes provider, the PodGroups of the
+// replica also report workers that cannot be placed, such as a worker gang in
+// role mode, and show when the PodScheduled=False of a leader is left from
+// before the scheduler admitted it. Without PodGroups, or when they cannot be
+// read, the leader decides. So does a terminal leader: it is about to be
+// replaced, and its replacement gets PodGroups of its own.
+func (r *LeaderWorkerSetReconciler) replicaUnschedulable(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) bool {
+	provider, ok := r.SchedulerProvider.(*schedulerprovider.KubernetesProvider)
+	if !ok || podutils.PodTerminal(*leader) {
+		return podutils.PodUnschedulable(*leader)
+	}
+	scheduling, err := provider.ReplicaScheduling(ctx, lws, leader)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Reading the PodGroups of a replica", "leader", klog.KObj(leader))
+		return podutils.PodUnschedulable(*leader)
+	}
+	return scheduling.Unschedulable() || (podutils.PodUnschedulable(*leader) && !scheduling.StaleUnschedulable(leader))
 }
 
 // explainUnschedulableGroups gives a Progressing=True condition the reason
